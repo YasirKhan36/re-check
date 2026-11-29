@@ -1,100 +1,91 @@
 # Recheck
 
-Recheck helps emergency department staff follow up on patients whose condition changes after triage. It covers the wait before the first physician or nurse practitioner assessment. Patients and companions report changes from a phone. Staff see a ranked review list, act on concerns, and hand off open tasks.
+> [!NOTE]
+> **This is a fork.** The original, [evanpoulson/re-check](https://github.com/evanpoulson/re-check), is our team's [Hack the Change 2026](https://hack-the-change-2026.devpost.com/) submission, so it stays as submitted. This copy only changes the README. The code is the same.
 
-This is a hackathon prototype:
+Patients can get worse while they wait in an emergency department. Recheck lets patients and companions report changes from a phone, or from a hardware pager if they don't have one, and gives staff a ranked list of who needs another look before the first assessment.
 
-- It uses only synthetic visits.
-- It runs next to Connect Care and Epic Rover. Connect Care stays the clinical record.
-- Its questions, rules and deadlines are demo values. They do not have clinical approval.
+| Staff review worklist | Patient check-in |
+| :---: | :---: |
+| <img src="docs/design/previews/worklist-desktop.png" alt="Review worklist showing an urgent chest pain report and a missed check-in, ordered by review priority" width="560"> | <img src="docs/design/previews/check-in-phone.png" alt="Patient check-in screen on a phone with a Start check-in button and an I need help now button" width="200"> |
 
 ## How it works
 
+1. A triage nurse enrols the visit and gives the patient a QR code, or a pager.
+2. The patient or a companion answers short check-ins or reports a concern. Follow-up questions depend on the complaint and earlier answers.
+3. Rules turn worrying answers into one review task per visit, ranked by urgency.
+4. Staff screens update live. Missed check-ins and unacknowledged urgent tasks go to the charge nurse.
+5. Timers open check-ins on a schedule set by the triage level, and send Web Push reminders when one is due.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  phone["Patient or companion phone<br/>QR link, no account"]
+  pager["Arduino UNO Q pager<br/>OLED, 3 buttons, LEDs, buzzer"]
+  staff["Staff browser<br/>Auth0 sign-in"]
+  web["web<br/>React + Vite"]
+  api["api<br/>FastAPI: contract, rules, timers"]
+  db[("PostgreSQL + TimescaleDB<br/>Tiger Cloud")]
+  qb["question-bank<br/>FHIR Questionnaire, CEDIS map"]
+  ahs["AHS wait-times feed"]
+
+  phone --> web
+  staff --> web
+  web -- "/api" --> api
+  pager -- "/api/pager over Wi-Fi" --> api
+  api -- "Server-Sent Events" --> web
+  api -- "Web Push reminders" --> phone
+  api --> db
+  qb --> api
+  ahs -- "poller" --> api
 ```
-patient / companion phone ──QR link──┐
-                                     ▼
-staff browser ──Auth0 sign-in──► web (React, Vite) ──/api──► api (FastAPI) ──► PostgreSQL + TimescaleDB (Tiger Cloud)
-                                     ▲                          │  ▲
-                                     └──── Server-Sent Events ──┘  └── question-bank/ (FHIR questions, CEDIS map)
-```
 
-1. A triage nurse enrols a visit and gives the patient a QR code.
-2. The patient or a companion scans the QR, then answers short check-ins or reports a concern.
-3. The API stores the report and runs the rules. In the same transaction, it opens or raises the one review task of the visit.
-4. The staff dashboards refresh live. Staff acknowledge the task, then assess the patient.
-5. Timers make a task when a check-in is missed. They send unacknowledged urgent tasks to the charge nurse.
-6. If the patient turned on reminders, the timers also send a Web Push reminder when a check-in is due.
-
-## Repository map
-
-| Path | Contents |
+| Part | What it does |
 | --- | --- |
-| [`api/`](api/README.md) | FastAPI service: contract, routes, rules, timers, synthetic cohort, wait-time poller |
-| [`web/`](web/README.md) | React front end for patients and staff |
-| [`db/`](db/README.md) | TimescaleDB schema, migrations, seed data, SQL checks |
-| [`question-bank/`](question-bank/README.md) | FHIR questions, CEDIS complaint map, translations |
-| [`auth0/`](auth0/README.md) | Auth0 tenant setup for staff sign-in |
-| [`infra/`](infra/README.md), [`deploy/`](deploy/README.md), `compose.yaml`, `.github/workflows/` | Demo deployment: Terraform, Docker Compose, Caddy, GitHub Actions |
-| [`docs/`](docs/README.md) | Project plan, hackathon runbook, research briefs and their source notes, design notes |
-| `media/` | Source logo. `web/src/components/Brand.tsx` uses it. |
-| [`AGENTS.md`](AGENTS.md) | Scope, stack and rules for all changes to the code |
+| [`web/`](web/README.md) | React, Vite and Tailwind screens for patients and staff: check-in in 15 languages, triage board, physician worklist, visit pages, charge nurse escalations and handover |
+| [`api/`](api/README.md) | FastAPI service. A Pydantic contract generates the web app's TypeScript types. Holds the rules, the check-in and escalation timers, Web Push, the synthetic cohort and the AHS wait-time poller. |
+| [`db/`](db/README.md) | PostgreSQL with TimescaleDB on Tiger Cloud. Reports, vitals and wait snapshots are hypertables, and writes are audited. No names or health numbers. |
+| [`question-bank/`](question-bank/README.md) | The questions as FHIR R4 resources, with branching follow-ups chosen by complaint group and CEDIS code |
+| [`pager/`](pager/README.md) | The Arduino pager for patients without a usable phone (below) |
+| [`auth0/`](auth0/README.md) | Staff sign-in. Patients sign in with the visit's QR token instead. |
+| [`infra/`](infra/README.md), [`deploy/`](deploy/README.md) | Terraform on AWS EC2, Docker Compose, Caddy for HTTPS, and a GitHub Actions deploy |
 
-## Quickstart
+## The pager
 
-You need Node.js for the web app and [uv](https://docs.astral.sh/uv/) for the API. uv installs Python 3.12.
+Not every patient has a phone with battery and data. The pager is a three-button device built on an Arduino UNO Q that gives them the same check-in. Its reports go through the same rules, tasks and staff screens as phone reports.
 
-### Web app with mocks
+- **Hardware:** a 1.3" 128x64 OLED on the Qwiic port, LEFT, CONFIRM and RIGHT buttons, red and green LEDs, and a buzzer. No soldering.
+- **Two halves:** the STM32 side ([`sketch/sketch.ino`](pager/sketch/sketch.ino)) draws the screen, reads the buttons and drives the lights. The Linux side ([`python/main.py`](pager/python/main.py)) runs the pages and the check-in, and polls the API.
+- **Same check-in as the phone:** every question from the bank fits an 8x21 character screen, including tick lists, the 0 to 10 pain scale and the circle-counting check. The STM32 side times that check, so a busy Linux side can't stretch it. Urgent warning signs send at once.
+- **Lights and sound:** green confirms each press and each delivered report. Red blinks with a beep when a check-in is due or the patient is called to the desk, and stays on when the connection drops.
+- **Works without a server:** a stub answers exactly as the API does, so the pager runs on a laptop as a simulator or on the board before the backend is up.
 
-You do not need the API or a database.
+[`pager/README.md`](pager/README.md) has the wiring, the screens and the testing steps.
+
+## Run it
+
+The web app runs on mock data, with no API or database:
 
 ```sh
 cd web
 npm install
-npm run dev        # http://localhost:5173
+npm run dev   # http://localhost:5173
 ```
 
-[`web/README.md`](web/README.md) shows the demo loop and the seeded patient links.
-
-### Full stack
-
-1. Make a root `.env` file. Set `RECHECK_DATABASE_URL` (as `recheck_api`) and `RECHECK_SECRET_KEY` (32+ characters). [`api/README.md`](api/README.md#develop) lists all settings. For a new database, do the steps in [`db/README.md`](db/README.md#set-up-a-database) first.
-2. Start the API:
-
-   ```sh
-   cd api
-   uv sync
-   uv run uvicorn recheck.main:app --reload --loop asyncio:SelectorEventLoop   # http://127.0.0.1:8000/docs
-   ```
-
-3. Start the web app with the mocks off:
-
-   ```sh
-   cd web
-   VITE_USE_MOCKS=false npm run dev
-   ```
-
-To sign in as staff without Auth0, set `RECHECK_DEMO_STAFF=true`. This turns on the demo role picker.
-
-### Docker
+The pager runs in a terminal, against its stub:
 
 ```sh
-docker compose up --build     # http://localhost:8080
+cd pager/python
+python main.py   # a = LEFT, s = CONFIRM, d = RIGHT, then Enter
 ```
 
-Compose has no database container. It uses the Tiger Cloud service in `RECHECK_DATABASE_URL`. See [`infra/README.md`](infra/README.md).
+For the full stack, see [`api/`](api/README.md), [`db/`](db/README.md) and [`infra/`](infra/README.md).
 
-## Checks
+## Limits
 
-| Area | Command |
-| --- | --- |
-| API | `cd api && uv run pytest` |
-| Web | `cd web && npm run typecheck && npm run lint && npm test && npm run build && npm run check:contract` |
-| Database | `psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -f db/tests/schema_checks.sql` |
+This is a hackathon prototype. It uses only synthetic visits, and its questions, rules and deadlines are demo values without clinical approval. It is meant to run next to Connect Care, which stays the clinical record.
 
-No CI workflow runs these checks yet. Run them before you open a pull request.
+## Team
 
-## Contributing
-
-Make a branch from the current `main`. Keep each branch to one change. Open a pull request into `main`. [`AGENTS.md`](AGENTS.md#git-workflow) has the full Git workflow.
-
-Read the [research brief](docs/research/recheck-waiting-room.md) before you change clinical pathways, escalation policy or pilot scope.
+[Evan Poulson](https://github.com/evanpoulson), [Febricant](https://github.com/Febricant), [Greenpitbulll](https://github.com/Greenpitbulll), [Jennifer Ebose](https://github.com/JenniferEbs) and [Muhammad Yasir Khan](https://github.com/YasirKhan36).
